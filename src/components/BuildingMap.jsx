@@ -1,4 +1,4 @@
-import { roomCondition } from "../services/helpers.js";
+import { occupancyLabel, roomCondition } from "../services/helpers.js";
 
 // A simple floor-plan style picture. Each block's colour shows the room's condition:
 //   green = comfortable, amber = within 1°C of the threshold, red = above the threshold.
@@ -14,7 +14,7 @@ export default function BuildingMap({ rooms, threshold }) {
         <div className="map-name">{room.room_name}</div>
         <div className="map-temp">{room.temperature_c.toFixed(1)} °C</div>
         <div className="map-meta">
-          {room.occupancy} people · HVAC {room.hvac_status}
+          {occupancyLabel(room)} · CO₂ {room.co2_ppm.toFixed(0)} ppm · HVAC {room.hvac_status}
         </div>
       </div>
     );

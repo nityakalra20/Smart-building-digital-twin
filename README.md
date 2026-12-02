@@ -1,300 +1,195 @@
 # Smart Building Digital Twin
 
-A software-only prototype of a **digital twin** of a small building (three rooms). A Python/Flask backend generates **simulated** sensor readings, applies a rule-based HVAC control, saves history to a CSV file and exposes everything as a REST API. A React dashboard displays the live state, alerts and a historical energy chart.
+A software prototype of a **digital twin** of a small building (three rooms). A Python/Flask backend replays **real historical measurements** from the UCI Occupancy Detection dataset record by record, applies a rule-based HVAC control, flags unusual readings and exposes everything as a REST API. A React dashboard shows the rooms, alerts, measured trends and an energy estimate as a live monitoring view.
 
-> **All data is simulated.** There are no physical sensors, no IoT hardware and no real building data. The dashboard shows a "Simulated Sensor Data" notice, and the API reports `"data_source": "simulated"`. The HVAC "control" is a software rule only; no real HVAC equipment is controlled.
-
-![Dashboard screenshot](docs/dashboard.png)
+> **What is real and what is not.** Temperature, humidity, light, CO₂, humidity ratio, occupied/unoccupied and timestamps are **real recorded values** from the dataset. HVAC ON/OFF is a **software rule** applied to the real temperature (no HVAC is controlled, and the dataset has no HVAC data). Energy is an **estimate** from assumed power figures (the dataset has no energy readings). The dashboard labels each of these.
 
 ---
 
 ## 1. Project overview and objectives
 
-**Overview.** The system keeps a virtual model (the "twin") of three rooms: Room 101, Room 102 and a Conference Room. The model updates every 5 seconds with simulated temperature, humidity, occupancy, HVAC status and energy estimates, and the dashboard mirrors that state.
+**Overview.** The system keeps a virtual model (the "twin") of three rooms: Room 101, Room 102 and a Conference Room. Each room is fed one recorded minute at a time from the dataset, and the dashboard mirrors that state.
 
 **Objectives**
 
-1. Simulate realistic, configurable sensor readings for three rooms.
-2. Apply a configurable rule-based HVAC control (default threshold 26 °C).
-3. Store readings with timestamps in CSV files.
-4. Provide a documented REST API returning JSON.
-5. Present the state, alerts and history in a responsive React dashboard.
-6. Verify the logic and API with automated tests.
+1. Load and validate a real public sensor dataset.
+2. Replay the records chronologically as a live feed (play, pause, step, reset, speed).
+3. Apply a configurable rule-based HVAC control (default threshold 22 °C).
+4. Detect unusual readings statistically.
+5. Provide a documented REST API returning JSON.
+6. Present the state, alerts, trends and an energy estimate in a React dashboard.
+7. Verify the logic and API with automated tests.
 
-## 2. Problem statement
+## 2. The dataset
 
-Facility managers often cannot see what is happening inside every room of a building, so overheating, wasted energy and equipment misuse go unnoticed. A digital twin gives a live, data-driven view of the building and lets control rules be tested safely. This project builds a low-cost software prototype of that idea, using simulated data so it can be developed and demonstrated without hardware.
+**UCI Occupancy Detection dataset** — https://archive.ics.uci.edu/dataset/357/occupancy+detection
+
+Measurements from **one office room** in February 2015, about one record per minute.
+
+| File | Records | Recorded | Mapped to |
+|---|---|---|---|
+| `datatraining.txt` | 8,143 | 2015-02-04 17:51 → 2015-02-10 09:33 | Room 101 |
+| `datatest.txt` | 2,665 | 2015-02-02 14:19 → 2015-02-04 10:43 | Room 102 |
+| `datatest2.txt` | 9,752 | 2015-02-11 14:48 → 2015-02-18 09:19 | Conference Room |
+| **Total** | **20,560** | 0 invalid rows, 0 duplicate timestamps | |
+
+Columns: `date`, `Temperature` (°C), `Humidity` (%), `Light` (lux), `CO2` (ppm), `HumidityRatio` (kg water / kg air), `Occupancy` (0 = unoccupied, 1 = occupied).
+
+**Room mapping.** The three files are three separate recording sessions of the same room. Giving each dashboard room its own session means every room shows genuine measurements and no room's numbers are copied into another. The honest limitation: the three "rooms" are really one room on different dates, so they are not simultaneous and do not influence each other.
+
+**Occupancy is binary.** The dataset says only whether the room was occupied, not how many people were in it. The dashboard shows *Occupied / Unoccupied* and the summary shows *rooms occupied (x of 3)*, never a head count.
 
 ## 3. System architecture
 
 ```
-┌────────────────────┐   JSON over HTTP (REST)   ┌──────────────────────────────┐
-│  React dashboard   │ ────────────────────────► │  Flask backend (app.py)      │
-│  (Vite, port 5173) │ ◄──────────────────────── │  port 5001                   │
-│  polls every 5 s   │                           │                              │
-└────────────────────┘                           │  ┌────────────────────────┐  │
-                                                 │  │ simulator.py           │  │
-                                                 │  │  - random readings     │  │
-                                                 │  │  - HVAC rule (pure)    │  │
-                                                 │  └───────────┬────────────┘  │
-                                                 │  ┌───────────▼────────────┐  │
-                                                 │  │ storage.py (CSV)       │  │
-                                                 │  └───────────┬────────────┘  │
-                                                 └──────────────┼───────────────┘
-                                                                ▼
-                                                  data/sensor_readings.csv
+┌────────────────────┐   JSON over HTTP (REST)   ┌────────────────────────────────┐
+│  React dashboard   │ ────────────────────────► │  Flask backend (app.py)        │
+│  (Vite, port 5173) │ ◄──────────────────────── │  port 5001                     │
+│  polls every 1 s   │                           │  ┌──────────────────────────┐  │
+└────────────────────┘                           │  │ dataset_loader.py        │  │
+                                                 │  │  read + validate, once   │  │
+                                                 │  └────────────┬─────────────┘  │
+                                                 │  ┌────────────▼─────────────┐  │
+                                                 │  │ digital_twin.py          │  │
+                                                 │  │  playback position       │  │
+                                                 │  │  HVAC rule, energy est., │  │
+                                                 │  │  anomaly detection       │  │
+                                                 │  └──────────────────────────┘  │
+                                                 └───────────────┬────────────────┘
+                                                                 ▲ read-only
+                                                  data/occupancy/*.txt (UCI dataset)
 ```
 
 | File | Responsibility |
 |---|---|
-| `backend/simulator.py` | Room definitions, random reading generator, **deterministic** HVAC rule, energy estimate, config validation, `SimulationState` |
-| `backend/storage.py` | Appending and reading the CSV file, tolerant of missing, empty or damaged files |
-| `backend/app.py` | Flask app, REST endpoints, JSON errors, CORS, background simulation thread |
+| `backend/dataset_loader.py` | Reads the three files once, validates columns, timestamps, numbers and 0/1 occupancy, reports invalid and duplicate rows, sorts by time |
+| `backend/digital_twin.py` | Room-to-file mapping, playback state, HVAC rule on real temperature, energy estimate, rolling z-score anomalies, background playback thread |
+| `backend/app.py` | Flask app, REST endpoints, JSON errors, CORS |
+| `backend/simulator.py` | Room definitions, the pure HVAC rule `decide_hvac()` and config limits (reused). Its random generator is no longer used by the app |
+| `backend/storage.py` | CSV helper from the earlier simulated version; kept and tested, not used by the app |
 | `frontend/src/services/api.js` | All HTTP calls to the backend |
-| `frontend/src/components/` | Header, summary cards, room cards, floor view, alert panel, energy chart, controls |
+| `frontend/src/components/` | Header, Controls (playback + threshold), SummaryCards, BuildingMap, AlertPanel, RoomCard, TrendChart, EnergyChart, DatasetInfo |
 
-## 4. Technology stack and justification
+## 4. How ingestion works
 
-| Technology | Why it was chosen |
-|---|---|
-| **Python + Flask** | Simple, readable, well suited to a small REST API; matches the Python knowledge needed for the project |
-| **flask-cors** | Lets the browser app on port 5173 call the API on port 5001 |
-| **React + Vite** | Component-based UI; Vite gives a fast dev server and simple configuration |
-| **Recharts** | Declarative React charts, minimal code for a line chart |
-| **CSV storage** | Human-readable, no database server, easy to open in Excel to verify data |
-| **pytest** | Concise tests and easy parametrisation |
+1. `create_app()` calls `load_dataset()` **once** at start-up; the records stay in memory, so requests never re-read the files.
+2. The folder is `data/occupancy/` by default, or the `DATASET_DIR` environment variable. No absolute paths are hard-coded.
+3. Each file's header has 7 names but each row has 8 values (a leading row number); the loader handles both. Dates may be quoted or not.
+4. A row with the wrong number of values, a bad timestamp, a non-numeric value or an Occupancy other than 0/1 is **counted and reported** (`invalid_rows`, with line numbers), never silently dropped.
+5. **Duplicate timestamps** within a file: the first record is kept, the rest are counted in `duplicate_rows`.
+6. Records are sorted by timestamp and keep their `source_file` and `source_line` for traceability.
+7. The original files are only read, never modified.
 
-## 5. Data flow (simulator → backend → frontend)
+If a file is missing the backend stops with a clear message telling you where to put the files.
 
-1. When the backend starts, it loads the latest saved readings from the CSV. If the CSV is missing or empty, it generates 30 past steps so the dashboard is not empty.
-2. A **single background thread** calls `SimulationState.step()` every `interval_seconds` (5 s). For each room it produces a new reading from the previous one (random walk with HVAC cooling).
-3. The HVAC status is decided by `decide_hvac(temperature, threshold)`.
-4. The readings are appended to `data/sensor_readings.csv`.
-5. The React app calls `GET /api/rooms` and `GET /api/history` every 5 seconds.
-6. React stores the JSON in state and re-renders the summary cards, room cards, floor view, alerts and chart.
+## 5. How playback works
 
-**Simulation model (short).** Occupancy changes by a small random amount each step. With HVAC OFF, temperature drifts toward the room's ambient temperature plus extra heat per person. With HVAC ON, it drops by 0.5 °C per step. Humidity drifts toward a target that rises with occupancy and falls when HVAC is on. Energy is `(0.3 kW base + 0.05 kW × people + HVAC kW if ON) × 0.25 h` per step, where each step represents 15 simulated minutes. These constants are assumptions, not measurements.
+- One shared **step counter**. At step *s*, each room shows record *s mod (session length)* of its own file.
+- **Play** starts a single background thread that adds 1 to the step every `1 / speed` seconds. At **1x** one recorded minute passes per real second; speeds are 1x, 2x, 5x, 10x, 30x.
+- **Pause** stops the counter, and **Play** carries on from the same record, so nothing is skipped. **Next record** advances one record by hand (while paused).
+- **Reset** pauses and returns to the start position (step 59, so the first hour of history is on screen).
+- When a session reaches its last record it starts again from its first record; the room's `loop` counter goes up. Each room card shows the record number and a progress bar.
+- All displayed times are the **dataset's timestamps**, not the computer's clock.
+- The backend starts in playing mode at 1x. Only one playback thread can exist (`use_reloader=False` and a start-once guard).
 
-## 6. Folder structure
+## 6. Derived values
 
-```
-smart-building-digital-twin/
-├── backend/
-│   ├── app.py
-│   ├── simulator.py
-│   ├── storage.py
-│   ├── requirements.txt
-│   └── tests/
-│       ├── conftest.py
-│       ├── test_api.py
-│       ├── test_logic.py
-│       └── test_storage.py
-├── frontend/
-│   ├── package.json
-│   ├── vite.config.js
-│   ├── index.html
-│   ├── .env.example
-│   └── src/
-│       ├── main.jsx
-│       ├── App.jsx
-│       ├── components/   (Header, SummaryCards, RoomCard, BuildingMap, AlertPanel, EnergyChart, Controls)
-│       ├── services/     (api.js, helpers.js)
-│       └── styles/       (index.css, App.css)
-├── data/                 (sensor_readings.csv is created here on first run)
-├── docs/                 (dashboard.png)
-├── DEMO_GUIDE.md
-├── VIVA_QA.md
-└── README.md
-```
+**HVAC rule.** `decide_hvac(temperature, threshold)`: ON above the threshold, OFF at or below it. The default is 22 °C because the recorded room stays between 19 and 24.4 °C. It can be changed from the dashboard (15–40 °C).
 
-## 7. Installation and setup
+**Energy estimate (not measured).** Per recorded minute, per room:
+`(0.3 kW base + 0.5 kW if occupied + room HVAC kW if the rule says ON) × 1/60 h`.
+HVAC power is the room's assumed value (2.0 / 1.8 / 2.5 kW). These figures are assumptions, shown on the dashboard as *estimate — not measured*.
 
-**Requirements:** Python 3.10+ and Node.js 18+ (it was built and tested with Python 3.13 and Node 22).
+**Anomaly detection.** For temperature, humidity and CO₂, each new value is compared with the previous 60 records (one hour) of the same session using a z-score. It is flagged when |z| ≥ 4. The standard deviation has a floor (0.1 °C, 0.3 %, 15 ppm) so a flat window cannot divide by zero or flag sensor-resolution noise. Light is not checked because lights switching on and off is normal. Flags are shown as "statistical flag, not a confirmed fault", with the parameter, value, z-score and recorded time. Over the first 10,000 steps about 50 of 90,000 checks are flagged.
 
-You need **two terminals**: Terminal 1 for the backend and Terminal 2 for the frontend.
+## 7. Installation and running (VS Code)
+
+**Requirements:** Python 3.10+ and Node.js 18+. Make sure the three dataset files are in `data/occupancy/`.
+
+Open the project folder in VS Code and open **two terminals** (Terminal → New Terminal).
 
 ### Terminal 1 – backend
 
 ```bash
-cd smart-building-digital-twin/backend
+cd backend
 python -m venv venv
-
-# Activate the virtual environment
-#   Windows (Command Prompt / PowerShell):  venv\Scripts\activate
-#   macOS / Linux:                          source venv/bin/activate
-
+# Windows:      venv\Scripts\activate
+# macOS/Linux:  source venv/bin/activate
 pip install -r requirements.txt
 python app.py
 ```
 
-The backend runs on **http://127.0.0.1:5001**. Leave this terminal open. On first run it creates `data/sensor_readings.csv`.
+You should see `[dataset] loaded 20560 records (0 invalid, 0 duplicates)`. The API runs on **http://127.0.0.1:5001**.
 
 ### Terminal 2 – frontend
 
 ```bash
-cd smart-building-digital-twin/frontend
+cd frontend
 npm install
 npm run dev
 ```
 
-Open **http://localhost:5173** in your browser.
+Open **http://localhost:5173**.
 
-If your backend is on a different address, copy `frontend/.env.example` to `frontend/.env` and edit `VITE_API_BASE_URL`.
-
-### Terminal 3 (optional) – tests
+### Tests
 
 ```bash
-cd smart-building-digital-twin/backend
-# virtual environment activated, as above
+cd backend
 python -m pytest -v
 ```
 
 ## 8. API documentation
 
-Base URL: `http://127.0.0.1:5001`. Every response uses one format:
+Base URL `http://127.0.0.1:5001`. Every response has the form
+`{"success": true, "data": {...}}` or `{"success": false, "error": {"code": "...", "message": "..."}}`.
 
-```json
-{ "success": true,  "data": { } }
-{ "success": false, "error": { "code": "INVALID_CONFIG", "message": "..." } }
-```
+| Method & path | Purpose |
+|---|---|
+| `GET /api/health` | Status, `data_source: "uci_dataset"`, number of records loaded |
+| `GET /api/rooms` | Current record of each room (real fields + HVAC rule + energy estimate + source file/line), building summary, threshold, playback status |
+| `GET /api/history?limit=60&room_id=room-101` | The last `limit` playback steps (1–1000) up to the current one, oldest first, plus an estimated-energy series |
+| `POST /api/simulation/step` | Advance playback by `{"steps": n}` records (1–500, default 1). Name kept for compatibility |
+| `GET /api/playback` | Playing/paused, speed, step, and per-room position, total, loop and progress |
+| `POST /api/playback/play` · `/pause` · `/reset` | Playback control |
+| `GET /api/config` | Threshold, playback speed, energy assumptions, anomaly settings, room-to-file mapping |
+| `PUT /api/config` | `{"temperature_threshold_c": 22.5}` (15–40) and/or `{"playback_speed": 10}` (1, 2, 5, 10, 30) |
+| `GET /api/dataset/info` | Records per file, invalid and duplicate counts, date range, occupied/unoccupied counts, room mapping |
+| `GET /api/anomalies` | Anomalies at the current record, recent anomalies from this playback, method description |
 
-### `GET /api/health`
-```json
-{ "success": true, "data": { "status": "ok", "service": "smart-building-digital-twin",
-  "data_source": "simulated", "server_time": "2026-10-28T16:27:19" } }
-```
+Errors: `400 INVALID_LIMIT`, `400 INVALID_STEPS`, `400 INVALID_JSON`, `400 INVALID_CONFIG`, `404 UNKNOWN_ROOM`, `404 UNKNOWN_ACTION`; unknown routes return JSON `404`, wrong methods JSON `405`.
 
-### `GET /api/rooms`
-Latest reading per room, a building summary and the current threshold.
-```json
-{ "success": true, "data": {
-  "rooms": [
-    { "room_id": "room-101", "room_name": "Room 101", "timestamp": "2026-10-28T16:27:16",
-      "temperature_c": 25.7, "humidity_pct": 48.8, "occupancy": 16,
-      "hvac_status": "OFF", "energy_kwh": 0.275, "exceeds_threshold": false },
-    { "room_id": "conference-room", "room_name": "Conference Room", "timestamp": "2026-10-28T16:27:16",
-      "temperature_c": 26.3, "humidity_pct": 47.3, "occupancy": 5,
-      "hvac_status": "ON", "energy_kwh": 0.762, "exceeds_threshold": true }
-  ],
-  "summary": { "average_temperature_c": 25.9, "average_humidity_pct": 48.9,
-               "total_occupancy": 33, "total_energy_kwh": 1.262, "rooms_with_hvac_on": 1 },
-  "temperature_threshold_c": 26.0,
-  "last_updated": "2026-10-28T16:27:16",
-  "data_source": "simulated" } }
-```
-(The `rooms` array is shortened here; the real response contains all three rooms.)
-
-### `GET /api/history?limit=60&room_id=room-101`
-`limit` = number of recent time points (1–1000, default 60). `room_id` is optional. Returns raw readings and an energy series for the chart.
-```json
-{ "success": true, "data": { "count": 180,
-  "readings": [ { "timestamp": "...", "room_id": "room-101", "...": "..." } ],
-  "energy_series": [ { "timestamp": "2026-10-28T16:27:16", "total_energy_kwh": 1.262,
-                       "by_room": { "room-101": 0.275, "room-102": 0.225, "conference-room": 0.762 } } ] } }
-```
-Errors: `400 INVALID_LIMIT`, `404 UNKNOWN_ROOM`.
-
-### `POST /api/simulation/step`
-Runs one (or several) simulation cycles immediately and saves them. Optional body: `{"steps": 3}` (1–50). Returns the same payload as `/api/rooms` plus `steps_run`, with status `201`. Errors: `400 INVALID_STEPS`, `400 INVALID_JSON`.
-
-### `GET /api/config`
-```json
-{ "success": true, "data": {
-  "config": { "temperature_threshold_c": 26.0, "interval_seconds": 5,
-              "simulated_minutes_per_step": 15, "temperature_min_c": 18.0, "temperature_max_c": 34.0,
-              "humidity_min_pct": 30.0, "humidity_max_pct": 70.0,
-              "cooling_rate_c": 0.5, "temperature_noise_c": 0.3 },
-  "rooms": [ { "id": "room-101", "name": "Room 101", "max_occupancy": 30 } ],
-  "data_source": "simulated" } }
-```
-
-### `PUT /api/config` (added for the demo)
-Body: `{"temperature_threshold_c": 24}` (15–40 °C) and/or `{"interval_seconds": 10}` (1–3600). Changing the threshold immediately re-evaluates HVAC status of the latest readings. Unknown keys, wrong types and out-of-range values return `400 INVALID_CONFIG`.
-
-Unknown routes return JSON `404`; wrong methods return JSON `405`.
-
-### Quick checks with curl
 ```bash
-curl http://127.0.0.1:5001/api/health
 curl http://127.0.0.1:5001/api/rooms
-curl -X POST http://127.0.0.1:5001/api/simulation/step
-curl -X PUT -H "Content-Type: application/json" -d '{"temperature_threshold_c": 24}' http://127.0.0.1:5001/api/config
-curl -X PUT -H "Content-Type: application/json" -d '{"temperature_threshold_c": 500}' http://127.0.0.1:5001/api/config
+curl http://127.0.0.1:5001/api/dataset/info
+curl -X POST http://127.0.0.1:5001/api/playback/pause
+curl -X POST -H "Content-Type: application/json" -d '{"steps": 10}' http://127.0.0.1:5001/api/simulation/step
+curl -X PUT -H "Content-Type: application/json" -d '{"playback_speed": 30}' http://127.0.0.1:5001/api/config
 ```
-On Windows Command Prompt, use `curl.exe` and escape the quotes as `"{\"temperature_threshold_c\": 24}"`, or use the browser for the GET endpoints.
 
 ## 9. Testing
 
-Run from `backend/` with the virtual environment active:
+`python -m pytest -v` runs **79 tests** in 4 files:
 
-```bash
-python -m pytest -v
-```
+- `test_dataset.py` – all three files load with the right counts and date range; records are chronological and traceable; first record matches the file; occupancy is binary; quoted and unquoted dates; bad rows reported with line numbers; duplicates kept-first and counted; unsorted input is sorted; missing column / missing file errors; playback never skips records; pause holds position; sessions loop correctly; invalid speed rejected; only one playback thread; energy formula; z-score with a flat window; anomalies are rare in normal data and an injected spike is detected.
+- `test_api.py` – every endpoint, the exact dataset values in `/api/rooms`, separate sessions per room, HVAC rule, binary occupancy in the summary, step/playback/reset, history window and ordering, config validation, dataset info, missing-dataset error, JSON 404/405.
+- `test_logic.py` – the HVAC rule and the original simulator logic.
+- `test_storage.py` – the CSV helper.
 
-**What the tests cover (48 test cases in 3 files)**
+Also checked: `npm run build` succeeds, and the dashboard was loaded in headless Chromium with both servers running (playback at 30x, no console errors).
 
-- HVAC ON above the threshold, OFF below it, OFF exactly at the threshold, custom thresholds.
-- Energy estimate (exact value and ON > OFF).
-- Config validation (wrong type, booleans, out-of-range, unknown keys, empty body).
-- `/api/health`, `/api/rooms` (3 expected rooms, fields, types, HVAC matches rule).
-- `/api/history` (limit, invalid limit, unknown room, room filter, seed data).
-- `/api/simulation/step` (adds 3 rows per step, multiple steps, invalid `steps`).
-- `PUT /api/config` (threshold change updates rooms, invalid values rejected).
-- CSV storage (missing file, empty file, damaged rows skipped, grouping and summing, restart without duplicate seed data).
-- The background loop starts only once.
+## 10. Known limitations
 
-Random behaviour is separated from the rules: the HVAC rule is a pure function, and the random simulator accepts a seeded `random.Random`, so tests are repeatable.
+- The dataset is **one room**. The three dashboard rooms replay three different recording periods of it, so they are not simultaneous and are not three physical rooms.
+- Occupancy is only occupied/unoccupied; the number of people is unknown.
+- There are no measured energy or HVAC values. HVAC is a threshold rule and energy is an estimate from assumed figures.
+- Anomaly flags are statistical and not confirmed faults; the window and threshold are fixed in code.
+- Playback position and threshold are kept in memory and reset when the backend restarts.
+- Polling every second rather than WebSockets. No authentication; Flask's development server is not for production.
+- Recharts 2.x is used; npm notes that this branch is no longer actively maintained.
 
-**Actual results (executed during development in a Linux environment, Python 3.13.18, pytest 9.2.0):**
+## 11. Future enhancements
 
-```
-============================== 48 passed in 0.19s ==============================
-```
-
-**Other checks that were actually performed in that environment**
-
-- Real backend started with `python app.py`: `/api/health` and `/api/rooms` answered, the CSV grew as the background loop ran (30 seed steps + live steps), and the response included the CORS header for `http://localhost:5173`.
-- `npm run build` for the frontend completed successfully.
-- With both servers running, an automated headless Chromium session confirmed: dashboard sections render, 3 room cards and the chart lines appear, setting the threshold to 15 gives 3 alerts and 3 HVAC-ON badges, an invalid threshold (99) shows the validation message, the "last updated" value changes by itself, and stopping the backend shows the error banner while keeping the last data on screen.
-
-**Not tested:** Windows and macOS, browsers other than Chromium, long-running (hours) operation, and the React code has no unit tests of its own.
-
-## 10. Sample simulation scenarios
-
-| # | Scenario | Steps | Expected behaviour |
-|---|---|---|---|
-| 1 | Normal operation | Open dashboard, wait 15 s | Values change every 5 s; temperatures hover around 25–27 °C; HVAC switches ON when a room is just above 26 °C and OFF after it cools |
-| 2 | Force alerts | Set threshold to 15 °C, press **Apply** | All rooms exceed it: 3 alerts, 3 × "HVAC ON", floor view turns red |
-| 3 | No HVAC needed | Set threshold to 35 °C | No alerts, all "HVAC OFF", floor view green |
-| 4 | Boundary rule | Unit test `decide_hvac(26.0, 26.0)` | Returns `OFF` (at the threshold = OFF) |
-| 5 | Manual stepping | Press **Run one simulation step** | A new reading appears immediately; 3 rows are added to the CSV |
-| 6 | Bad input | Enter 99 as the threshold | Error message: "temperature_threshold_c must be between 15.0 and 40.0." |
-| 7 | Backend down | Stop Terminal 1 | Red banner, "Backend unavailable"; last data stays visible; recovers automatically when restarted |
-| 8 | Persistence | Stop and restart the backend | Dashboard continues from the saved readings; no new seed data is added |
-
-To start from scratch, stop the backend and delete `data/sensor_readings.csv`.
-
-## 11. Known limitations
-
-- All data is simulated; the model is simplified and not calibrated against any real building.
-- Temperature of one room does not affect other rooms (no heat transfer or outdoor weather).
-- The HVAC rule is a plain on/off threshold with no hysteresis, so it can switch ON/OFF every step near the threshold.
-- Energy values are estimates from assumed power figures.
-- CSV storage grows without limit and is read in full on each history request; it is not suited to large data.
-- The configuration is kept in memory; changes to the threshold are not saved after a restart.
-- Polling every 5 seconds is used instead of WebSockets.
-- No authentication; the dev server (Flask development server) is not meant for production.
-- Only two settings can be changed at run time; the room definitions are fixed in code.
-- Recharts 2.x is used; npm prints a notice that the 2.x branch is no longer actively maintained.
-
-## 12. Future enhancements
-
-- Replace simulated values with real sensor data (for example via MQTT).
-- Add hysteresis or a PID-style controller, and a schedule-based setpoint.
-- Heat exchange between rooms and an outdoor-weather model.
-- Use a database (SQLite/PostgreSQL) and persist configuration.
-- WebSockets or Server-Sent Events for live push updates.
-- A 3D or floor-plan model of a real building; more rooms and floors.
-- User login and role-based access.
-- Anomaly detection or energy forecasting (machine learning).
-- Frontend unit tests and deployment with a production server (gunicorn + static hosting).
+- Real-time sensors (e.g. via MQTT) feeding the same twin model.
+- A dataset with several rooms and metered energy, to replace the estimate.
+- Occupancy prediction from CO₂/light (the purpose of the original dataset).
+- Hysteresis or PID HVAC control; a database instead of in-memory state; WebSockets.

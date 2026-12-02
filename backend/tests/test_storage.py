@@ -1,6 +1,9 @@
-"""CSV storage tests: normal use plus missing / empty / damaged files."""
+"""CSV storage tests: normal use plus missing / empty / damaged files.
 
-from app import create_app
+storage.py is no longer used by the dataset-driven app, but the module is kept
+(and tested) for saving readings in the original CSV format.
+"""
+
 from storage import CsvStorage, FIELDS
 
 
@@ -66,29 +69,3 @@ def test_history_groups_rooms_by_timestamp_and_sums_energy(tmp_path):
     assert [p["timestamp"] for p in series] == ["t1", "t2"]
     assert series[0]["total_energy_kwh"] == 3.0
     assert series[1]["by_room"] == {"room-101": 3.0}
-
-
-def test_app_starts_with_an_empty_csv_and_creates_seed_data(tmp_path):
-    path = tmp_path / "readings.csv"
-    path.write_text("")
-    app = create_app(csv_path=str(path), seed=1)
-    data = app.test_client().get("/api/rooms").get_json()["data"]
-    assert len(data["rooms"]) == 3
-
-
-def test_app_restarts_from_saved_csv_without_new_seed_data(tmp_path):
-    path = str(tmp_path / "readings.csv")
-    create_app(csv_path=path, seed=1)
-    rows_after_first_start = len(CsvStorage(path).read_all())
-    create_app(csv_path=path, seed=2)   # second start must not add seed data again
-    assert len(CsvStorage(path).read_all()) == rows_after_first_start
-
-
-def test_background_loop_only_starts_once(tmp_path):
-    app = create_app(csv_path=str(tmp_path / "r.csv"), seed=1, start_background=False)
-    loop = app.config["SIMULATOR_LOOP"]
-    loop.start()
-    first_thread = loop._thread
-    loop.start()   # second call must be ignored
-    assert loop._thread is first_thread
-    loop.stop()

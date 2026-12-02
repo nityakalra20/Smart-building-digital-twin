@@ -46,3 +46,15 @@ export const updateThreshold = (temperatureThresholdC) =>
     method: "PUT",
     body: JSON.stringify({ temperature_threshold_c: temperatureThresholdC }),
   });
+
+export const advanceRecords = (steps = 1) =>
+  request("/api/simulation/step", { method: "POST", body: JSON.stringify({ steps }) });
+
+export const playbackAction = (action) => request(`/api/playback/${action}`, { method: "POST" });
+
+export const setPlaybackSpeed = (speed) =>
+  request("/api/config", { method: "PUT", body: JSON.stringify({ playback_speed: speed }) });
+
+export const getDatasetInfo = () => request("/api/dataset/info");
+
+export const getAnomalies = () => request("/api/anomalies");

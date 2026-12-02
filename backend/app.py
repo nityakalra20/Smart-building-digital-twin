@@ -2,8 +2,11 @@
 app.py - Flask backend (REST API) for the Smart Building Digital Twin.
 
 Run it with:   python app.py
-It serves JSON on http://localhost:5001 and, in the background, creates a new
-SIMULATED reading for each room every few seconds and saves it to a CSV file.
+It serves JSON on http://localhost:5001.
+
+The twin is driven by REAL historical measurements from the UCI Occupancy
+Detection dataset (data/occupancy/*.txt), replayed record by record like a
+live feed. See dataset_loader.py and digital_twin.py.
 
 Every response uses the same JSON shape:
     success:  {"success": true,  "data": {...}}
@@ -11,27 +14,29 @@ Every response uses the same JSON shape:
 """
 
 import os
-import threading
+import sys
 from datetime import datetime
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 
-from simulator import SimulationState, ROOMS, summarize_rooms
-from storage import CsvStorage
+from dataset_loader import DatasetError, load_dataset
+from digital_twin import (
+    ANOMALY_WINDOW,
+    ANOMALY_Z_THRESHOLD,
+    BASE_LOAD_KW,
+    OCCUPIED_LOAD_KW,
+    ROOM_SOURCES,
+    DigitalTwin,
+    PlaybackLoop,
+)
+from simulator import ROOMS, THRESHOLD_MAX_C, THRESHOLD_MIN_C
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_CSV_PATH = os.path.join(BASE_DIR, "..", "data", "sensor_readings.csv")
-
-SEED_HISTORY_STEPS = 30       # readings created on first start
-MAX_STEPS_PER_REQUEST = 50    # limit for POST /api/simulation/step
+MAX_STEPS_PER_REQUEST = 500    # limit for POST /api/simulation/step
 MAX_HISTORY_LIMIT = 1000
+DATA_SOURCE = "uci_dataset"
 
-
-# ---------------------------------------------------------------------------
-# Small helpers for consistent JSON responses
-# ---------------------------------------------------------------------------
 
 def ok(data, status=200):
     return jsonify({"success": True, "data": data}), status
@@ -41,52 +46,29 @@ def fail(code, message, status):
     return jsonify({"success": False, "error": {"code": code, "message": message}}), status
 
 
-# ---------------------------------------------------------------------------
-# Background simulation loop
-# ---------------------------------------------------------------------------
-
-class BackgroundSimulator:
-    """Calls `run_step()` every `interval_seconds` in a separate thread.
-
-    `_started` makes sure only ONE loop exists per object, so the simulation
-    is never duplicated.
-    """
-
-    def __init__(self, run_step, get_interval):
-        self._run_step = run_step
-        self._get_interval = get_interval
-        self._stop_event = threading.Event()
-        self._thread = None
-        self._started = False
-
-    def start(self):
-        if self._started:
-            return
-        self._started = True
-        self._thread = threading.Thread(target=self._loop, name="simulator", daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._stop_event.set()
-
-    def _loop(self):
-        # wait() returns True when stop() was called, otherwise after the interval.
-        while not self._stop_event.wait(self._get_interval()):
-            try:
-                self._run_step()
-            except Exception as error:  # keep the loop alive whatever happens
-                print(f"[simulator] step failed: {error}")
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-# ---------------------------------------------------------------------------
-# Application factory
-# ---------------------------------------------------------------------------
+def summarize(rooms):
+    """Building summary computed only from the real readings on screen."""
+    count = len(rooms)
+    return {
+        "average_temperature_c": round(sum(r["temperature_c"] for r in rooms) / count, 2),
+        "average_humidity_pct": round(sum(r["humidity_pct"] for r in rooms) / count, 2),
+        "average_co2_ppm": round(sum(r["co2_ppm"] for r in rooms) / count, 1),
+        "rooms_occupied": sum(1 for r in rooms if r["occupied"]),
+        "room_count": count,
+        "total_energy_kwh": round(sum(r["energy_kwh"] for r in rooms), 4),
+        "rooms_with_hvac_on": sum(1 for r in rooms if r["hvac_status"] == "ON"),
+    }
 
-def create_app(csv_path=None, seed=None, start_background=False, seed_history=True):
-    """Build the Flask app.
 
-    Tests call create_app(csv_path=<temp file>, seed=1) so they get their own
-    file and repeatable numbers, with no background thread.
+def create_app(dataset_dir=None, start_background=False, **_legacy_kwargs):
+    """Build the Flask app. The dataset is read ONCE here, not per request.
+
+    Tests call create_app() with no background thread so playback only moves
+    when they ask it to. Raises DatasetError if the dataset files are missing.
     """
     app = Flask(__name__)
 
@@ -95,51 +77,43 @@ def create_app(csv_path=None, seed=None, start_background=False, seed_history=Tr
     ).split(",")
     CORS(app, resources={r"/api/*": {"origins": allowed_origins}})
 
-    storage = CsvStorage(csv_path or DEFAULT_CSV_PATH)
-    state = SimulationState(seed=seed)
-    step_lock = threading.Lock()  # one simulation step (and CSV write) at a time
-
-    # --- start-up data: continue from the CSV, or create an initial dataset ---
-    saved_latest = storage.read_latest_per_room()
-    if saved_latest:
-        state.restore(saved_latest)
-    elif seed_history:
-        storage.append(state.make_seed_history(SEED_HISTORY_STEPS))
-
-    def run_step():
-        """One simulation cycle: generate readings and save them to the CSV."""
-        with step_lock:
-            readings = state.step(datetime.now())
-            storage.append(readings)
-            return readings
-
-    app.config["STATE"] = state
-    app.config["STORAGE"] = storage
-
-    simulator_loop = BackgroundSimulator(
-        run_step, lambda: state.get_config()["interval_seconds"]
-    )
-    app.config["SIMULATOR_LOOP"] = simulator_loop
+    dataset = load_dataset(dataset_dir)
+    twin = DigitalTwin(dataset)
+    loop = PlaybackLoop(twin)
+    app.config["TWIN"] = twin
+    app.config["PLAYBACK_LOOP"] = loop
     if start_background:
-        simulator_loop.start()
+        twin.play()
+        loop.start()
 
-    # --- helper that builds the "rooms" payload ---
-
-    def build_rooms_payload():
-        config = state.get_config()
-        threshold = config["temperature_threshold_c"]
-        rooms = []
-        for reading in state.get_latest():
-            room = dict(reading)
-            room["exceeds_threshold"] = reading["temperature_c"] > threshold
-            rooms.append(room)
-        last_updated = max((r["timestamp"] for r in rooms), default=None)
+    def rooms_payload():
+        rooms = twin.latest()
         return {
             "rooms": rooms,
-            "summary": summarize_rooms(rooms),
-            "temperature_threshold_c": threshold,
-            "last_updated": last_updated,
-            "data_source": "simulated",
+            "summary": summarize(rooms),
+            "temperature_threshold_c": twin.threshold_c,
+            "last_updated": max(r["timestamp"] for r in rooms),
+            "playback": twin.status(),
+            "data_source": DATA_SOURCE,
+        }
+
+    def config_payload():
+        return {
+            "config": {
+                "temperature_threshold_c": twin.threshold_c,
+                "playback_speed": twin.speed,
+                "energy_assumptions": {
+                    "base_load_kw": BASE_LOAD_KW,
+                    "occupied_load_kw": OCCUPIED_LOAD_KW,
+                    "hvac_power_kw": {r["id"]: r["hvac_power_kw"] for r in ROOMS},
+                    "minutes_per_record": 1,
+                },
+                "anomaly_detection": {"window_records": ANOMALY_WINDOW, "z_threshold": ANOMALY_Z_THRESHOLD},
+            },
+            "rooms": [
+                {"id": r["id"], "name": r["name"], "source_file": ROOM_SOURCES[r["id"]]} for r in ROOMS
+            ],
+            "data_source": DATA_SOURCE,
         }
 
     # ------------------------------------------------------------------
@@ -148,43 +122,40 @@ def create_app(csv_path=None, seed=None, start_background=False, seed_history=Tr
 
     @app.get("/api/health")
     def health():
-        return ok(
-            {
-                "status": "ok",
-                "service": "smart-building-digital-twin",
-                "data_source": "simulated",
-                "server_time": datetime.now().isoformat(timespec="seconds"),
-            }
-        )
+        return ok({
+            "status": "ok",
+            "service": "smart-building-digital-twin",
+            "data_source": DATA_SOURCE,
+            "dataset_records": twin.info["total_records"],
+            "server_time": datetime.now().isoformat(timespec="seconds"),
+        })
 
     @app.get("/api/rooms")
     def get_rooms():
-        return ok(build_rooms_payload())
+        return ok(rooms_payload())
 
     @app.get("/api/history")
     def get_history():
-        # ?limit=<number of recent time points>   ?room_id=<id>
         limit_text = request.args.get("limit", "60")
         try:
             limit = int(limit_text)
         except ValueError:
             return fail("INVALID_LIMIT", "limit must be a whole number.", 400)
         if not 1 <= limit <= MAX_HISTORY_LIMIT:
-            return fail(
-                "INVALID_LIMIT", f"limit must be between 1 and {MAX_HISTORY_LIMIT}.", 400
-            )
+            return fail("INVALID_LIMIT", f"limit must be between 1 and {MAX_HISTORY_LIMIT}.", 400)
 
         room_id = request.args.get("room_id")
-        if room_id and room_id not in {r["id"] for r in ROOMS}:
+        if room_id and room_id not in ROOM_SOURCES:
             return fail("UNKNOWN_ROOM", f"Unknown room_id '{room_id}'.", 404)
 
-        history = storage.read_history(limit_steps=limit, room_id=room_id)
+        history = twin.history(limit=limit, room_id=room_id)
         history["count"] = len(history["readings"])
+        history["data_source"] = DATA_SOURCE
         return ok(history)
 
     @app.post("/api/simulation/step")
     def simulation_step():
-        # Optional JSON body: {"steps": 3}  (default 1)
+        """Advance the playback by N dataset records (default 1). Kept for compatibility."""
         steps = 1
         if request.data:
             body = request.get_json(silent=True)
@@ -194,42 +165,81 @@ def create_app(csv_path=None, seed=None, start_background=False, seed_history=Tr
             if isinstance(steps, bool) or not isinstance(steps, int):
                 return fail("INVALID_STEPS", "steps must be a whole number.", 400)
             if not 1 <= steps <= MAX_STEPS_PER_REQUEST:
-                return fail(
-                    "INVALID_STEPS",
-                    f"steps must be between 1 and {MAX_STEPS_PER_REQUEST}.",
-                    400,
-                )
-
-        new_readings = []
-        for _ in range(steps):
-            new_readings = run_step()
-        payload = build_rooms_payload()
+                return fail("INVALID_STEPS", f"steps must be between 1 and {MAX_STEPS_PER_REQUEST}.", 400)
+        twin.advance(steps)
+        payload = rooms_payload()
         payload["steps_run"] = steps
         return ok(payload, 201)
 
     @app.get("/api/config")
     def get_config():
-        return ok(
-            {
-                "config": state.get_config(),
-                "rooms": [
-                    {"id": r["id"], "name": r["name"], "max_occupancy": r["max_occupancy"]}
-                    for r in ROOMS
-                ],
-                "data_source": "simulated",
-            }
-        )
+        return ok(config_payload())
 
     @app.put("/api/config")
     def update_config():
         body = request.get_json(silent=True)
-        if not isinstance(body, dict):
-            return fail("INVALID_JSON", "Body must be a JSON object.", 400)
-        try:
-            config = state.update_config(body)
-        except ValueError as error:
-            return fail("INVALID_CONFIG", str(error), 400)
-        return ok({"config": config})
+        if not isinstance(body, dict) or not body:
+            return fail("INVALID_JSON", "Body must be a non-empty JSON object.", 400)
+        allowed = {"temperature_threshold_c", "playback_speed"}
+        unknown = set(body) - allowed
+        if unknown:
+            return fail(
+                "INVALID_CONFIG",
+                f"Unknown or read-only setting(s): {', '.join(sorted(unknown))}. "
+                f"Allowed: {', '.join(sorted(allowed))}.",
+                400,
+            )
+        if "temperature_threshold_c" in body:
+            value = body["temperature_threshold_c"]
+            if not _is_number(value):
+                return fail("INVALID_CONFIG", "temperature_threshold_c must be a number.", 400)
+            if not THRESHOLD_MIN_C <= value <= THRESHOLD_MAX_C:
+                return fail(
+                    "INVALID_CONFIG",
+                    f"temperature_threshold_c must be between {THRESHOLD_MIN_C} and {THRESHOLD_MAX_C}.",
+                    400,
+                )
+        if "playback_speed" in body:
+            try:
+                twin.set_speed(body["playback_speed"])
+            except ValueError as error:
+                return fail("INVALID_CONFIG", str(error), 400)
+        if "temperature_threshold_c" in body:
+            twin.set_threshold(body["temperature_threshold_c"])
+        return ok(config_payload())
+
+    @app.get("/api/dataset/info")
+    def dataset_info():
+        info = dict(twin.info)
+        info["room_mapping"] = {
+            r["id"]: {"room_name": r["name"], "source_file": ROOM_SOURCES[r["id"]]} for r in ROOMS
+        }
+        info["note"] = (
+            "All three files were recorded in the same office room on different dates. "
+            "Each dashboard room replays one file."
+        )
+        return ok(info)
+
+    @app.get("/api/playback")
+    def playback_status():
+        return ok(twin.status())
+
+    @app.post("/api/playback/<action>")
+    def playback_action(action):
+        if action == "play":
+            twin.play()
+            loop.start()  # does nothing if the loop is already running
+        elif action == "pause":
+            twin.pause()
+        elif action == "reset":
+            twin.reset()
+        else:
+            return fail("UNKNOWN_ACTION", "action must be play, pause or reset.", 404)
+        return ok(twin.status())
+
+    @app.get("/api/anomalies")
+    def get_anomalies():
+        return ok(twin.anomalies())
 
     # ------------------------------------------------------------------
     # Error handlers: always answer with JSON, never an HTML error page
@@ -248,7 +258,15 @@ def create_app(csv_path=None, seed=None, start_background=False, seed_history=Tr
 
 
 if __name__ == "__main__":
-    application = create_app(start_background=True)
-    # use_reloader=False => the file watcher does not start a second copy of the
-    # program, so only ONE background simulation loop ever runs.
+    try:
+        application = create_app(start_background=True)
+    except DatasetError as error:
+        print(f"[dataset] {error}")
+        print("Put datatraining.txt, datatest.txt and datatest2.txt in data/occupancy/ "
+              "(or set the DATASET_DIR environment variable) and start again.")
+        sys.exit(1)
+    info = application.config["TWIN"].info
+    print(f"[dataset] loaded {info['total_records']} records "
+          f"({info['invalid_rows']} invalid, {info['duplicate_rows']} duplicates) from {info['directory']}")
+    # use_reloader=False => only ONE playback loop ever runs.
     application.run(host="127.0.0.1", port=5001, debug=False, use_reloader=False)
